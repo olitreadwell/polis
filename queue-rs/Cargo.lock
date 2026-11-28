@@ -994,6 +994,7 @@ dependencies = [
  "polis-auth",
  "polis-migrate",
  "polis-queue-adapter",
+ "polis-routing-plan",
  "polis-topic-map",
  "postgres",
  "rand",
@@ -1052,6 +1053,24 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "uuid",
+]
+
+[[package]]
+name = "polis-routing-equation"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "polis-routing-plan"
+version = "0.1.0"
+dependencies = [
+ "polis-routing-equation",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
