@@ -29,6 +29,7 @@ mod decode;
 mod identity;
 mod limits;
 mod measure;
+mod neighbours;
 mod plan;
 mod projection;
 mod refusal;
@@ -46,6 +47,10 @@ pub use cache::{
 pub use identity::{ContentId, RowIdentity, SOURCE_ID_PREFIX, source_id};
 pub use limits::{Limit, SourceLimits};
 pub use measure::Measure;
+pub use neighbours::{
+    BuildKind, MAX_NEIGHBOUR_K, NEIGHBOUR_MARGIN, NeighbourBuild, PreviousGraph, RANK_KERNEL_K10,
+    Rebuilt, SetKey, build_neighbours, neighbour_build_bytes, pairing, update_neighbours,
+};
 pub use plan::{
     BuildRefusal, Fallback, MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES, NeededFrame, Plan,
     PlanDraw, PlanKind, RuleConfig,
@@ -54,3 +59,10 @@ pub use projection::{FrameCounts, FrameNeeds, Frames, Projection};
 pub use refusal::{Key, SourceRefusal};
 pub use reserve::{REVIEWED_RUSTC, ordered_maps_charge, std_bounds_reviewed};
 pub use scan::Tally;
+// What the vote shadow's routing comparison draws with: today's rule,
+// `stored-weights/1`, and its inputs. polis-api reaches the equation crate
+// only through this crate.
+pub use polis_routing_equation::{
+    Candidates, CommentId, DrawRefusal, Drawn, ParamSet, SourceId, StoredWeight, StoredWeights,
+    Unit, stored_weights_1,
+};
