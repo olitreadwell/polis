@@ -22,15 +22,11 @@ use polis_routing_equation::{
 };
 use std::mem::size_of;
 
-/// The most candidates any plan draws over: the default comment limit of a
-/// projection. A longer list is today's draw, refused before any copy.
-pub const MAX_PLAN_CANDIDATES: usize = 40_000;
-
-/// The most comments, and the most candidates, a floor plan with
-/// `meta_policy = exclude` is built for or draws over. An upper refusal
-/// bound while the exclude-meta cost is open, not a measured serving
-/// envelope: a conversation over it keeps today's draw.
-pub const MAX_EXCLUDE_META_COMMENTS: usize = 10_000;
+/// The most candidates any plan draws over, and the most comments a floor
+/// plan with `meta_policy = exclude` is built for or draws over: defined
+/// beside the stored form's reader in the draw crate, which bounds what it
+/// reads by them.
+pub use polis_routing_draw::stored::{MAX_EXCLUDE_META_COMMENTS, MAX_PLAN_CANDIDATES};
 
 /// The longest source id the library admits (`SourceId::new`), charged for
 /// every source id a plan or a receipt holds.
@@ -111,6 +107,16 @@ impl RuleConfig {
     /// The canonical plain form.
     pub fn to_plain(&self) -> String {
         self.param_set().to_plain()
+    }
+
+    /// The rule's identity: the SHA-256 of its canonical plain text alone.
+    /// The count policy is not hashed beside it: it is fixed by the rule's
+    /// version (the registry's `count_policy`, never a parameter), and
+    /// `parse` refuses any policy that does not resolve to the same rule, so
+    /// the text alone names it. The stored form's writer and reader use this
+    /// definition, and anything else that names a rule by digest calls it.
+    pub fn digest(&self) -> [u8; 32] {
+        rule_text_digest(&self.to_plain())
     }
 
     /// The frames this rule reads: the stored map for `stored-weights/1`,
@@ -324,6 +330,30 @@ fn add(a: u64, b: Option<u64>) -> Option<u64> {
 }
 
 impl Plan {
+    /// A stored-weights plan read back from its stored form: the map (or
+    /// none) and the source its receipts name. `entries` is the map's
+    /// length, as `Plan::build` records it from the frame.
+    pub(crate) fn stored_weights_from_parts(
+        map: Option<StoredWeights>,
+        entries: usize,
+        source: SourceId,
+    ) -> Plan {
+        Plan {
+            variant: Variant::StoredWeights {
+                map,
+                entries,
+                source,
+            },
+        }
+    }
+
+    /// A uniform plan read back from its stored form.
+    pub(crate) fn uniform_from_parts(source: SourceId) -> Plan {
+        Plan {
+            variant: Variant::Uniform { source },
+        }
+    }
+
     /// Builds the plan for `config` from one read's frames. Uniform needs no
     /// frame; stored weights need only the stored map (read, even if
     /// absent); the floor needs the extremity, groups and meta frames.
@@ -858,4 +888,10 @@ fn floor_terms(c: &FloorCounts, term: &mut dyn FnMut(&'static str, u64)) -> Opti
     // The meta set the floor plan keeps.
     add("floor: meta set", map(c.meta, id, 0))?;
     Some(())
+}
+
+/// `RuleConfig::digest`, from the canonical text: the reader checks a stored
+/// digest against its text before parsing it.
+pub(crate) fn rule_text_digest(plain: &str) -> [u8; 32] {
+    polis_routing_draw::stored::rule_text_digest(plain)
 }
