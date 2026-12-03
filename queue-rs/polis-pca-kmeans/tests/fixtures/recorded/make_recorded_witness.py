@@ -43,6 +43,42 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
       candidates (the engine's consensus_stats_df, in the order conv_repness
       gives it) with their exact ties; and any line the engine printed.
   ... --cuts 585,1171,... : explicit cumulative vote counts in place of --ticks.
+  ... --order production : replay each update's votes as the production
+      service hands them to update_votes. The cuts stay the time cuts above;
+      each update's batch is then sorted by (tid, pid, created), stably, as
+      the service's vote read orders its rows (delphi/polismath/database/
+      postgres.py, _vote_rows: ORDER BY zid, tid, pid, created), and its
+      lastVoteTimestamp is the batch's largest created (once the batch is
+      sorted its last vote is no longer the latest). Each update also
+      records the engine's row and column order (raw_rating_mat's index and
+      columns) as 'rows' and 'cols', and the file records "order":
+      "production". --order time (the default) is the replay every file
+      recorded before this option was added used, unchanged.
+  ... --restart-at R : with --order production, the production service's
+      restart before update R (delphi/polismath/poller/service.py, load-or-
+      init): the document the engine wrote at update R - 1 goes through the
+      service's own encoding (database/postgres.py, encode_math_blob:
+      json.dumps with utils/serialization.py's convert_numpy_types) and
+      back, Conversation.from_dict restores it, and update R is the whole
+      history up to its cut in (tid, pid, created) order, as the service's
+      full-history read gives it (postgres.py, poll_votes(zid, None)). The
+      engine's warm state that from_dict does not restore (the per-k group
+      clusterings, the smoother, the in-conversation set and the row order)
+      starts again from what that read rebuilds. The moderation applied at
+      update R is the whole state, as the service's reload reads it: the
+      set the latest non-empty --moderation entry up to R gives. Every
+      update also records 'document': the fields of the document the engine writes (to_dict,
+      through the same encoder) that the math steps' capture reads, as
+      plain JSON numbers, exactly as the service stores them; the file
+      records "restart_at": R.
+  ... --documents : with --order production (and --restart-at R, when given),
+      record per update only 'document': what the engine's document holds of
+      every field the math steps' capture reads, the representativeness and
+      the consensus included (Conversation._compute_repness runs after the
+      clusters, as the service's recompute does, then to_dict through the
+      service's encoder), as plain JSON numbers; 'pca' as its 'center' and
+      'comps' only, as the capture reads it. Beside it 'tick',
+      'n_votes_so_far' and 'restarted'. The file records "documents": true.
   ... --pca-only --out <file.json> : per update only the PCA (center, comps,
       components in full, digests of the centre and projections, start vectors,
       row and column order), for the ordered-arithmetic comparison (run on the
@@ -50,6 +86,7 @@ taken verbatim); no vote is written anywhere. Public fixture data only.
 """
 import argparse
 import contextlib
+import copy
 import hashlib
 import json
 import platform
@@ -173,6 +210,20 @@ def clusters(cs):
              'center': [bits(v) for v in c['center']]} for c in cs]
 
 
+# The fields of the engine's document the math steps' capture reads
+# (queue-rs/src/math/capture.rs, FIELDS) that a seed and the row order use.
+DOCUMENT_FIELDS = ('tids', 'in-conv', 'pca', 'base-clusters', 'group-clusters',
+                   'mod-out', 'meta-tids')
+# With --documents, every field the capture reads.
+CAPTURE_FIELDS = DOCUMENT_FIELDS + ('repness', 'consensus')
+
+
+def served_document(conv, encode):
+    """The document the service writes for this state (to_dict through the
+    service's encoder), read back as the database gives it."""
+    return json.loads(encode(copy.deepcopy(conv).to_dict()))
+
+
 def parse_moderation(spec):
     out = {}
     if not spec:
@@ -244,6 +295,15 @@ def run(a):
     from polismath.pca_kmeans_rep.clusters import calculate_silhouette_sklearn
     import polismath.pca_kmeans_rep.repness as rep
     import pandas
+    if a.restart_at or a.documents:
+        if a.order != 'production':
+            sys.exit('--restart-at and --documents need --order production')
+        # The service's encoder (database/postgres.py, encode_math_blob) is
+        # json.dumps with this default; that module needs a database driver.
+        from polismath.utils.serialization import convert_numpy_types
+
+        def encode_math_blob(data):
+            return json.dumps(data, default=convert_numpy_types)
 
     with open(a.votes_csv, 'rb') as fh:
         csv_sha = hashlib.sha256(fh.read()).hexdigest()
@@ -262,9 +322,31 @@ def run(a):
         chosen = []
         for i in range(ticks_n):
             batch = votes[cuts[i]:cuts[i + 1]]
-            conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': batch[-1]['created']},
-                                     recompute=False)
+            if a.order == 'production':
+                batch = sorted(batch, key=lambda v: (v['tid'], v['pid'], v['created']))
+                last = max(v['created'] for v in batch)
+            else:
+                last = batch[-1]['created']
+            if a.restart_at and i + 1 == a.restart_at:
+                # The service's load-or-init: restore the stored document,
+                # then rebuild the matrix from the whole history.
+                conv = Conversation.from_dict(served_document(conv, encode_math_blob))
+                full = sorted(votes[:cuts[i + 1]], key=lambda v: (v['tid'], v['pid'], v['created']))
+                conv = conv.update_votes({'votes': full,
+                                          'lastVoteTimestamp': max(v['created'] for v in full)},
+                                         recompute=False)
+            else:
+                conv = conv.update_votes({'votes': batch, 'lastVoteTimestamp': last},
+                                         recompute=False)
             given = moderation.get(i + 1, [])
+            if a.restart_at and i + 1 == a.restart_at:
+                # The service's reload applies the whole moderation state
+                # (postgres.py, poll_moderation(zid, None)), not one update's
+                # poll: the set the latest non-empty poll up to this update
+                # gave, as update_moderation keeps it.
+                for j in range(1, i + 2):
+                    if moderation.get(j):
+                        given = moderation[j]
             conv = conv.update_moderation({'mod_out_tids': given}, recompute=False)
             prev_pca = conv.pca
             start = None
@@ -316,6 +398,24 @@ def run(a):
                 'smoother': sm,
                 'group_clusters': clusters(conv.group_clusters),
             })
+            if a.order == 'production':
+                tick['rows'] = [int(p) for p in conv.raw_rating_mat.index]
+                tick['cols'] = [int(c) for c in conv.raw_rating_mat.columns]
+            if a.restart_at:
+                written = served_document(conv, encode_math_blob)
+                tick['document'] = {k: written.get(k) for k in DOCUMENT_FIELDS}
+                tick['restarted'] = i + 1 == a.restart_at
+            if a.documents:
+                with contextlib.redirect_stdout(sys.stderr):
+                    conv._compute_repness()
+                    written = served_document(conv, encode_math_blob)
+                document = {k: written.get(k) for k in CAPTURE_FIELDS}
+                document['pca'] = {k: written['pca'][k] for k in ('center', 'comps')}
+                ticks.append({'tick': i + 1, 'n_votes_so_far': cuts[i + 1],
+                              'restarted': bool(a.restart_at) and i + 1 == a.restart_at,
+                              'document': document})
+                print(f"tick {i+1}: smoother {sm}", file=sys.stderr)
+                continue
             if recorder:
                 tick['kmeans_calls'] = recorder.calls
             if a.repness:
@@ -330,6 +430,13 @@ def run(a):
         doc = {'votes_csv_sha256': csv_sha, 'n_votes': n, 'ticks_requested': ticks_n,
                'moderation_spec': a.moderation or '', 'numpy': np.__version__,
                'sklearn': sklearn.__version__, 'ticks': ticks}
+        if a.order == 'production':
+            doc['order'] = 'production'
+        if a.restart_at:
+            doc['restart_at'] = a.restart_at
+        if a.documents:
+            doc['documents'] = True
+            doc['machine'] = platform.machine()
         if a.repness:
             doc.update({'pandas': pandas.__version__, 'python': sys.version.split()[0],
                         'machine': platform.machine(), 'cuts': cuts[1:]})
@@ -347,7 +454,10 @@ def main():
     ap.add_argument('--steps', action='store_true')
     ap.add_argument('--pca-only', action='store_true')
     ap.add_argument('--repness', action='store_true')
+    ap.add_argument('--documents', action='store_true')
     ap.add_argument('--cuts')
+    ap.add_argument('--order', choices=['time', 'production'], default='time')
+    ap.add_argument('--restart-at', type=int, default=0)
     ap.add_argument('--out')
     run(ap.parse_args())
 

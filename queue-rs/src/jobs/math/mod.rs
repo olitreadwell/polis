@@ -24,6 +24,15 @@
 //! connections, each statement bounded by statement and lock timeouts (the
 //! math connection's for its whole session), no transaction held across a
 //! step; a connection the server ended is replaced, never a reason to stop.
+//!
+//! After each representativeness job that succeeded, the update's results are
+//! compared with the Python engine's document and one line is logged
+//! (`observe`): reads only, whenever the worker runs, and nothing that goes
+//! wrong in it reaches the job, its chain or the loop.
+pub mod admission;
+pub mod due;
+pub mod observe;
+pub mod steps;
 pub mod store;
 
 use super::{
@@ -120,14 +129,43 @@ impl StepFailure {
     }
 }
 
-/// One kind's computation. Later pieces implement it (the PCA, k-means,
-/// representativeness and routing-weight steps). A step is told its job's
-/// context, including the admission manifest, and decides what it reads
-/// from that manifest alone; it writes nothing itself: the worker stores
-/// what it returns.
+/// What a step read before its computation, handed to its run.
+pub struct Read(Box<dyn std::any::Any + Send>);
+
+impl Read {
+    /// Nothing read.
+    pub fn nothing() -> Self {
+        Self(Box::new(()))
+    }
+
+    pub fn of<T: Send + 'static>(value: T) -> Self {
+        Self(Box::new(value))
+    }
+
+    /// The value read, if it is a `T`.
+    pub fn take<T: 'static>(self) -> Option<T> {
+        self.0.downcast::<T>().ok().map(|b| *b)
+    }
+}
+
+/// One kind's computation (`steps`: the PCA, k-means and
+/// representativeness steps). A step is told its job's context, including
+/// the admission manifest, and decides what it reads from that manifest
+/// alone. `read` runs on the worker's own connection, each read in a
+/// bounded read-only transaction committed before `run` starts; `run`
+/// computes on the step's own thread under its kind's maximum, with no
+/// connection. A step writes nothing itself: the worker stores what `run`
+/// returns.
 pub trait Step: Send + Sync {
     fn kind(&self) -> MathKind;
-    fn run(&self, job: &JobContext) -> std::result::Result<Output, StepFailure>;
+    fn read(
+        &self,
+        _db: &mut postgres::Client,
+        _job: &JobContext,
+    ) -> std::result::Result<Read, StepFailure> {
+        Ok(Read::nothing())
+    }
+    fn run(&self, job: &JobContext, read: Read) -> std::result::Result<Output, StepFailure>;
 }
 
 /// The steps a worker can run, one per kind.
@@ -144,10 +182,11 @@ impl Steps {
         self
     }
 
-    /// The steps built into this binary. None yet: with the switch on, a
-    /// worker refuses to start until the kinds it is given have steps.
+    /// The steps built into this binary: the PCA, k-means and
+    /// representativeness steps (`steps::built`). A worker given a kind
+    /// with no step (routing weights, today) refuses to start.
     pub fn built() -> Self {
-        Self::new()
+        steps::built()
     }
 
     fn get(&self, kind: MathKind) -> Option<Arc<dyn Step>> {
@@ -166,14 +205,15 @@ enum StepRun {
 /// Runs a step on its own thread and waits at most `max` for it. A thread
 /// cannot be stopped from outside, so one that runs past `max` is left
 /// running and its answer is never read.
-fn run_step(step: Arc<dyn Step>, ctx: &JobContext, max: Duration) -> StepRun {
+fn run_step(step: Arc<dyn Step>, ctx: &JobContext, read: Read, max: Duration) -> StepRun {
     let (tx, rx) = mpsc::sync_channel(1);
     let job = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("math-step".into())
         .spawn(move || {
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.run(&job)))
-                .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")));
+            let ran =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.run(&job, read)))
+                    .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")));
             let _ = tx.send(ran);
         });
     let Ok(handle) = spawned else {
@@ -254,6 +294,8 @@ pub struct Worker {
     reaper: Reaper,
     /// Steps left running past their maximum by this process.
     abandoned_steps: usize,
+    /// Where the comparison's lines go: standard error, as every line does.
+    observations: Box<dyn FnMut(&str) + Send>,
 }
 
 /// Connects, checks the database and the login, and checks that every
@@ -314,6 +356,7 @@ pub fn start(cfg: &Config, steps: Steps) -> std::result::Result<Worker, StartErr
         counters: Counters::default(),
         reaper: Reaper::new(cfg.lease_seconds, cfg.reap_interval),
         abandoned_steps: 0,
+        observations: Box::new(readiness::emit),
         cfg: cfg.clone(),
     })
 }
@@ -330,6 +373,12 @@ impl Worker {
     /// Steps this process left running past their maximum.
     pub fn abandoned_steps(&self) -> usize {
         self.abandoned_steps
+    }
+
+    /// Sends the comparison's lines (`observe`) to `to` in place of standard
+    /// error, for the tests that read them.
+    pub fn observations_to(&mut self, to: Box<dyn FnMut(&str) + Send>) {
+        self.observations = to;
     }
 
     /// The worker's own connection to the math tables. A connection the
@@ -483,7 +532,11 @@ impl Worker {
         );
         let max = self.cfg.math_step_max(ctx.kind);
         let ran = match self.steps.get(ctx.kind) {
-            Some(step) => run_step(step, &ctx, max),
+            // Read what admission bound, release, then compute.
+            Some(step) => match self.read_for(&step, &ctx) {
+                Ok(read) => run_step(step, &ctx, read, max),
+                Err(failure) => StepRun::Done(Err(failure)),
+            },
             None => StepRun::Done(Err(StepFailure::permanent("math_kind_without_step"))),
         };
         let ran = match ran {
@@ -553,7 +606,39 @@ impl Worker {
                 return self.fail(lease, Some(&ctx), &failure);
             }
         };
+        if outcome == Outcome::Succeeded && ctx.kind == MathKind::Repness {
+            self.observe(&ctx);
+        }
         Ok(outcome)
+    }
+
+    /// The comparison of the update a representativeness job just finished
+    /// with Python's document, and its one line (`observe`). The job has
+    /// committed: nothing here changes its outcome.
+    fn observe(&mut self, ctx: &JobContext) {
+        let line = observe::observation(self.db().ok(), ctx);
+        (self.observations)(&line);
+    }
+
+    /// A step's reads on the worker's connection; a connection that cannot
+    /// be had, or a read that panics, is a failed attempt to retry.
+    fn read_for(
+        &mut self,
+        step: &Arc<dyn Step>,
+        ctx: &JobContext,
+    ) -> std::result::Result<Read, StepFailure> {
+        let db = self.db().map_err(|e| {
+            line(&format!("job {} reads: no connection: {e}", ctx.job_id));
+            StepFailure::retry("math_reads_failed")
+        })?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.read(db, ctx)))
+            .unwrap_or_else(|_| Err(StepFailure::retry("math_step_panicked")))
+    }
+
+    /// One admission pass (`admission::pass`: the due query, then each due
+    /// chain ended, admitted or refused) on the worker's connection.
+    pub fn admit(&mut self, settings: &due::MathSettings) -> Result<admission::PassReport> {
+        admission::pass(self.db()?, settings)
     }
 
     fn succeeded(&mut self, lease: &Lease) -> Outcome {
@@ -827,6 +912,20 @@ pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
         }
     };
     line(&format!("started owner={}", worker.owner()));
+    // The listed conversations and the served math label: an unset or
+    // empty list admits nothing.
+    let settings = match due::MathSettings::from_env(&cfg.env, |k| std::env::var(k).ok()) {
+        Ok(s) => s,
+        Err(e) => {
+            line(&format!("config refused: {e:#}"));
+            return EXIT_CONFIG;
+        }
+    };
+    line(&format!(
+        "admitting {} listed conversation(s) under label {:?}",
+        settings.conversations.len(),
+        settings.math_env
+    ));
     let mut next_reap = Instant::now();
     while !shutdown::requested() {
         if Instant::now() >= next_reap {
@@ -834,6 +933,26 @@ pub fn run(cfg: Config, steps: fn() -> Steps) -> i32 {
             if let Err(e) = worker.reap() {
                 line(&format!("reap failed: {e}"));
             }
+        }
+        match worker.admit(&settings) {
+            Ok(report) => {
+                for a in report.admitted() {
+                    line(&format!(
+                        "admitted {} job {} for conversation {} tick {}",
+                        a.kind.name(),
+                        a.job_id,
+                        a.zid,
+                        a.math_tick
+                    ));
+                }
+                for (kind, zid, e) in &report.failed {
+                    line(&format!(
+                        "admission of {} for conversation {zid} failed this pass: {e}",
+                        kind.name()
+                    ));
+                }
+            }
+            Err(e) => line(&format!("admission pass failed: {e:#}")),
         }
         let passed = worker.pass();
         if worker.abandoned_steps() > 0 {
@@ -901,6 +1020,11 @@ mod tests {
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
             ("store.rs", include_str!("store.rs")),
+            ("due.rs", include_str!("due.rs")),
+            ("admission.rs", include_str!("admission.rs")),
+            ("steps.rs", include_str!("steps.rs")),
+            ("observe.rs", include_str!("observe.rs")),
+            ("compare.rs", include_str!("../../math/compare.rs")),
         ] {
             // The test itself names what it forbids; read only the code above it.
             let code = source.split("#[cfg(test)]").next().unwrap_or(source);
